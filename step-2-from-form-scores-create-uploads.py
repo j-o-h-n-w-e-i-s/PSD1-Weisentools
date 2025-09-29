@@ -186,24 +186,67 @@ id_to_roster = {row[id_col]: row for _, row in roster.iterrows()}
 alias_map = {row["Email"]: (row["Id"], row["Name"]) for _, row in aliases.iterrows()}
 
 # ----------------------------- Matching helpers -----------------------------
+
+def name_tokens_all(s: str):
+    """Order-insensitive tokens for robust comparison."""
+    s = clean_name(s).lower().replace(",", " ")
+    return [t for t in re.findall(r"[a-z0-9']+", s)]
+
+def token_set_ratio(a: str, b: str) -> float:
+    """Order-insensitive Jaccard token similarity."""
+    ta, tb = set(name_tokens_all(a)), set(name_tokens_all(b))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+def last_two_words(s: str) -> str:
+    """For names without a comma, guess a two-word surname if present."""
+    parts = clean_name(s).split()
+    return " ".join(parts[-2:]).lower() if len(parts) >= 3 else (parts[-1].lower() if parts else "")
+
 def best_name_match(target_name: str):
-    """Return (row, score) from roster or (None, 0)"""
+    """Return (row, score) from roster or (None, 0).
+       Uses (a) exact first+last, (b) multi-word last support, and
+       (c) token-set similarity as an order-insensitive fallback.
+    """
     t_first, t_last = name_tokens(target_name)
+    t_last2 = last_two_words(target_name)  # handles 'Cabrera Esparza'
+    t_full = clean_name(target_name).lower()
+
     if not t_first and not t_last:
         return (None, 0.0)
-    block = roster[roster["__r_last"] == t_last] if t_last else roster
-    if block.empty:
-        block = roster
-    exact = block[(block["__r_first"] == t_first) & (block["__r_last"] == t_last)]
+
+    # Build a candidate block that tolerates multi-word last names.
+    block = roster.copy()
+    if t_last:
+        mask_exact_last = (block["__r_last"] == t_last)
+        mask_suffix_last = block["__r_last"].str.endswith(" " + t_last, na=False)
+        mask_last2 = (block["__r_last"] == t_last2) if t_last2 else False
+        mask_contains_last = block["__r_last"].str.contains(rf"\b{re.escape(t_last)}\b", case=False, regex=True, na=False)
+        mask = mask_exact_last | mask_suffix_last | mask_last2 | mask_contains_last
+        cand = block[mask]
+        if not cand.empty:
+            block = cand  # tighten search space, but keep a non-empty block
+
+    # (1) High-confidence: exact first + tolerant last
+    exact = block[(block["__r_first"] == t_first) &
+                  ((block["__r_last"] == t_last) |
+                   (block["__r_last"] == t_last2) |
+                   (block["__r_last"].str.endswith(" " + t_last, na=False)) |
+                   (block["__r_last"].str.contains(rf"\b{re.escape(t_last)}\b", case=False, regex=True, na=False)))]
     if len(exact) == 1:
         return (exact.iloc[0], 1.0)
-    t_full = clean_name(target_name).lower()
+
+    # (2) Score candidates using both sequence ratio and token-set ratio
     best_row = None
     best_score = 0.0
     for _, r in block.iterrows():
-        s = difflib.SequenceMatcher(None, t_full, r["__r_name"].lower()).ratio()
+        seq = difflib.SequenceMatcher(None, t_full, r["__r_name"].lower()).ratio()
+        tok = token_set_ratio(t_full, r["__r_name"].lower())
+        s = max(seq, tok)  # be generous when tokens are identical but order differs
         if s > best_score:
             best_score, best_row = s, r
+
     return (best_row, best_score or 0.0)
 
 def email_to_name_guess(e: str) -> str:
